@@ -114,16 +114,9 @@ pub(crate) const CLASSIC_CT_PTE: u64 = PTE_GPU_SHARED_RW;
 const CLASSIC_CT_RANGE: (u64, u64) = (CLASSIC_CT_GVA, CLASSIC_CT_BYTES as u64);
 
 /// Leaf attributes of the memory of a Classic render pair that only the GPU touches while a VM
-/// maps it: no firmware mapping, and no CPU write before the pair is unmapped. Generation 15 keeps
-/// it in the GPU's L2 and the SLC, as `drm/asahi` does (g15/vm.rs, `LEAF_CACHED`). Its generation
-/// 16 allocator maps it uncached, so that stays as it is.
-pub(crate) const fn classic_gpu_only_pte(g15_abi: bool) -> u64 {
-    if g15_abi {
-        PTE_GPU_CACHED_RW
-    } else {
-        PTE_GPU_SHARED_RW
-    }
-}
+/// maps it: no firmware mapping, and no CPU write before the pair is unmapped. Both generation 15
+/// and generation 16 keep it in the GPU's L2 and the SLC (`LEAF_CACHED` in `drm/asahi`).
+pub(crate) const CLASSIC_GPU_ONLY_PTE: u64 = PTE_GPU_CACHED_RW;
 const R_POOL_GVA: u64 = 0x70_1000_0000;
 const R_STATE_GVA: u64 = 0x70_1200_0000;
 const R_LIST_GVA: u64 = 0x70_1202_0000;
@@ -826,6 +819,19 @@ pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] 
 /// it can live in the GPU's L2 and the SLC. The CPU seeds the free list and the page list, and
 /// firmware shares the auxiliary page, so every other range stays uncached.
 pub(crate) const fn classic_scs_pte(i: usize) -> u64 {
+    if i == 0 {
+        PTE_GPU_CACHED_RW
+    } else {
+        PTE_GPU_SHARED_RW
+    }
+}
+
+/// Leaf attributes of range `i` of a Classic compute reservation (`ensure_classic_compute_mapped`).
+/// Range 0 is the UMA shader-private pool: only the GPU loads and stores it, with no CPU mapping
+/// and no firmware address, so it lives in the GPU's L2 and the SLC like `classic_scs_pte`. The
+/// remaining ranges hold CPU-seeded allocator state, page lists, preemption/context buffers, or
+/// firmware auxiliary pages and stay uncached.
+pub(crate) const fn classic_compute_pte(i: usize) -> u64 {
     if i == 0 {
         PTE_GPU_CACHED_RW
     } else {
@@ -3358,7 +3364,7 @@ impl Vm {
             pages[off + 2] = sl.aux_fw.pages.as_slice();
         }
         let n = 3 + 3 * slot_count;
-        self.map_internal_ranges(&ranges[..n], &pages[..n], |_| PTE_GPU_SHARED_RW)?;
+        self.map_internal_ranges(&ranges[..n], &pages[..n], classic_compute_pte)?;
         *self.classic_compute_state.lock() = Some(state);
         self.classic_compute_mapped.store(true, Ordering::Release);
         Ok(())
@@ -3961,9 +3967,8 @@ impl Vm {
     }
 
     fn map_classic_slot(
-        pt: &mut PgTable, sl: &ClassicRenderPassSlot, span: (u64, u64), g15_abi: bool,
+        pt: &mut PgTable, sl: &ClassicRenderPassSlot, span: (u64, u64),
     ) -> Result {
-        let gpu_only = classic_gpu_only_pte(g15_abi);
         for (base_va, pages) in [
             (sl.pre_gva[0], sl.pre0.pages()),
             (sl.pre_gva[1], sl.pre1.pages()),
@@ -3971,7 +3976,7 @@ impl Vm {
             (sl.heap_gva, sl.heap_meta.pages()),
             (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
         ] {
-            Self::map_within_attr(pt, span, base_va, pages, gpu_only)?;
+            Self::map_within_attr(pt, span, base_va, pages, CLASSIC_GPU_ONLY_PTE)?;
         }
         /* The CPU zeroes the TPC buffer after a GPU recovery, while it is mapped. */
         for (base_va, pages) in [
@@ -4026,7 +4031,7 @@ impl Vm {
                         .iter()
                         .zip(ranges[6 + old_len..6 + target].iter())
                     {
-                        Self::map_classic_slot(&mut g.pt, sl, span, is_g15_abi)?;
+                        Self::map_classic_slot(&mut g.pt, sl, span)?;
                     }
                     Ok(g.binding.asid())
                 })();
@@ -4153,7 +4158,13 @@ impl Vm {
             }
             let map_res: Result<u32> = (|| {
                 let mut g = self.inner.lock();
-                Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
+                Self::map_within_attr(
+                    &mut g.pt,
+                    range,
+                    range.0,
+                    pages.pages(),
+                    CLASSIC_GPU_ONLY_PTE,
+                )?;
                 Ok(g.binding.asid())
             })();
             match map_res {
@@ -4200,10 +4211,16 @@ impl Vm {
                 ranges[0],
                 ranges[0].0,
                 rp.pb_heap.pages(),
-                classic_gpu_only_pte(rp.is_g15_abi),
+                CLASSIC_GPU_ONLY_PTE,
             )?;
-            for (&range, pages) in ranges[1..].iter().zip([
+            Self::map_within_attr(
+                &mut g.pt,
+                ranges[1],
+                ranges[1].0,
                 rp.uma_pool.pages(),
+                CLASSIC_GPU_ONLY_PTE,
+            )?;
+            for (&range, pages) in ranges[2..].iter().zip([
                 rp.uma_state.pages(),
                 rp.uma_list.pages(),
                 rp.managers.uma_aux_fw.pages.as_slice(),
@@ -4213,7 +4230,13 @@ impl Vm {
             }
             for (ext, &range) in rp.pb_heap_ext.iter().zip(PB_HEAP_EXT_RANGES.iter()) {
                 if let Some(pages) = ext.as_ref() {
-                    Self::map_within(&mut g.pt, range, range.0, pages.pages())?;
+                    Self::map_within_attr(
+                        &mut g.pt,
+                        range,
+                        range.0,
+                        pages.pages(),
+                        CLASSIC_GPU_ONLY_PTE,
+                    )?;
                 }
             }
             for (sl, &span) in rp
@@ -4221,7 +4244,7 @@ impl Vm {
                 .iter()
                 .zip(ranges[6..].iter())
             {
-                Self::map_classic_slot(&mut g.pt, sl, span, rp.is_g15_abi)?;
+                Self::map_classic_slot(&mut g.pt, sl, span)?;
             }
             if let Some(ref ct) = rp.ct {
                 Self::map_within_attr(
@@ -5895,8 +5918,10 @@ mod tests {
 #[kernel::macros::kunit_tests(aurora_vm_scs_map)]
 mod scs_map_tests {
     use super::{
-        classic_scs_pool_gva, classic_scs_pte, classic_scs_ranges, classic_scs_render_ranges,
-        unmap_ranges, Vm, CLASSIC_SCS_RENDER_POOL_GVA,
+        classic_compute_client_ranges, classic_compute_pte, classic_scs_pool_gva, classic_scs_pte,
+        classic_scs_ranges, classic_scs_render_ranges, unmap_ranges, Vm, CLASSIC_GPU_ONLY_PTE,
+        CLASSIC_SCS_RENDER_POOL_GVA, COMPUTE_CTX_STORE_BYTES, COMPUTE_PREEMPT_BYTES,
+        PB_HEAP_EXT_RANGES,
     };
     use crate::chip::PAGE_SIZE;
     use crate::uat::{PgTable, Uat, PTE_GPU_CACHED_RW, PTE_GPU_SHARED_RW};
@@ -6004,6 +6029,76 @@ mod scs_map_tests {
                 PgTable::free_pt_pages(core::ptr::null_mut(), freed);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_classic_compute_pool_cached_and_teardown() -> Result {
+        let spec = crate::chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let tlbis = || uat.tlbi_count.load(Ordering::Relaxed);
+        let ranges =
+            classic_compute_client_ranges(SEEDS, COMPUTE_PREEMPT_BYTES, COMPUTE_CTX_STORE_BYTES);
+
+        let mut pt = PgTable::new(core::ptr::null_mut())?;
+        map(&mut pt, &ranges, classic_compute_pte)?;
+        assert!(mapped_as(&pt, &ranges, |i| {
+            [
+                PTE_GPU_CACHED_RW, /* UMA shader-private pool */
+                PTE_GPU_SHARED_RW, /* freelist state */
+                PTE_GPU_SHARED_RW, /* page list */
+                PTE_GPU_SHARED_RW, /* preemption buffer */
+                PTE_GPU_SHARED_RW, /* context store */
+                PTE_GPU_SHARED_RW, /* auxiliary page */
+            ][i]
+        }));
+
+        let before = tlbis();
+        let mut steps = 0u64;
+        let freed = unmap_ranges(&uat, &ranges, |step| {
+            assert_eq!(tlbis() - before, steps);
+            if steps == 1 {
+                assert!(mapped_as(&pt, &ranges, |_| PTE_GPU_SHARED_RW));
+            }
+            step(&mut pt);
+            steps += 1;
+            2
+        });
+        assert_eq!(steps, 2);
+        assert_eq!(tlbis() - before, 2);
+        for &(va, _) in &ranges {
+            assert_eq!(pt.lookup(va), 0);
+        }
+        PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_classic_pb_ext_teardown_downgrades_first() -> Result {
+        let spec = crate::chip::lookup_by_id(0x8132).ok_or(ENODEV)?;
+        let uat = Uat::new(core::ptr::null_mut(), spec)?;
+        let tlbis = || uat.tlbi_count.load(Ordering::Relaxed);
+        let mut pt = PgTable::new(core::ptr::null_mut())?;
+        map(&mut pt, &PB_HEAP_EXT_RANGES, |_| CLASSIC_GPU_ONLY_PTE)?;
+        assert!(mapped_as(&pt, &PB_HEAP_EXT_RANGES, |_| PTE_GPU_CACHED_RW));
+
+        let before = tlbis();
+        let mut steps = 0u64;
+        let freed = unmap_ranges(&uat, &PB_HEAP_EXT_RANGES, |step| {
+            assert_eq!(tlbis() - before, steps);
+            if steps == 1 {
+                assert!(mapped_as(&pt, &PB_HEAP_EXT_RANGES, |_| PTE_GPU_SHARED_RW));
+            }
+            step(&mut pt);
+            steps += 1;
+            2
+        });
+        assert_eq!(steps, 2);
+        assert_eq!(tlbis() - before, 2);
+        for &(va, _) in &PB_HEAP_EXT_RANGES {
+            assert_eq!(pt.lookup(va), 0);
+        }
+        PgTable::free_pt_pages(core::ptr::null_mut(), freed);
         Ok(())
     }
 }
